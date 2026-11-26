@@ -373,6 +373,11 @@ exports.updateDeliveryOrder = async (req, res) => {
 
         // Handle delivery order items if provided
         if (Array.isArray(items)) {
+            const Store = require('../models/store');
+            const validStores = await Store.findAll({ attributes: ['id'], transaction: t });
+            const validStoreIdSet = new Set(validStores.map(s => s.id));
+            const defaultStoreId = validStores.length > 0 ? validStores[0].id : null;
+
             // Get existing items
             const existingItems = await DeliveryOrderItem.findAll({
                 where: { deliveryOrderId: deliveryOrder.id },
@@ -407,12 +412,26 @@ exports.updateDeliveryOrder = async (req, res) => {
                         }
                     }
 
+                    // Resolve and validate storeId
+                    let resolvedStoreId = existingItem.storeId;
+                    if (item.storeId !== undefined) {
+                        if (item.storeId === null || item.storeId === 0 || item.storeId === '0' || item.storeId === '') {
+                            resolvedStoreId = null;
+                        } else if (validStoreIdSet.has(Number(item.storeId))) {
+                            resolvedStoreId = Number(item.storeId);
+                        } else {
+                            resolvedStoreId = (existingItem.storeId && validStoreIdSet.has(existingItem.storeId))
+                                ? existingItem.storeId
+                                : defaultStoreId;
+                        }
+                    }
+
                     await existingItem.update({
                         itemId: item.itemId !== undefined ? item.itemId : existingItem.itemId,
                         qty: item.qty !== undefined ? item.qty : existingItem.qty,
                         freeQty: itemFreeQty !== undefined ? itemFreeQty : 0,
                         batchId: item.batchId !== undefined ? item.batchId : existingItem.batchId,
-                        storeId: item.storeId !== undefined ? item.storeId : existingItem.storeId,
+                        storeId: resolvedStoreId,
                         acceptedQty: item.acceptedQty !== undefined ? item.acceptedQty : existingItem.acceptedQty,
                         rejectedQty: item.rejectedQty !== undefined ? item.rejectedQty : existingItem.rejectedQty,
                         damagedQty: item.damagedQty !== undefined ? item.damagedQty : existingItem.damagedQty,
@@ -443,13 +462,22 @@ exports.updateDeliveryOrder = async (req, res) => {
                         }
                     }
 
+                    let resolvedNewStoreId = null;
+                    if (item.storeId && item.storeId !== 0 && item.storeId !== '0') {
+                        if (validStoreIdSet.has(Number(item.storeId))) {
+                            resolvedNewStoreId = Number(item.storeId);
+                        } else {
+                            resolvedNewStoreId = defaultStoreId;
+                        }
+                    }
+
                     const newItem = await DeliveryOrderItem.create({
                         deliveryOrderId: deliveryOrder.id,
                         itemId: item.itemId,
                         qty: item.qty,
                         freeQty: itemFreeQty || 0,
                         batchId: item.batchId || null,
-                        storeId: item.storeId || null,
+                        storeId: resolvedNewStoreId,
                         acceptedQty: item.acceptedQty || 0,
                         rejectedQty: item.rejectedQty || 0,
                         damagedQty: item.damagedQty || 0,
