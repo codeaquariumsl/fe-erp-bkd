@@ -5,7 +5,7 @@ const Item = require('../models/item');
 const ItemPrice = require('../models/itemPrice');
 const Stock = require('../models/stock');
 const StockDetail = require('../models/stockDetail');
-const { sequelize, Route, DeliveryOrder, User, CustomerItemCode, Category, Location, Batch, BatchItem, CustomerCategoryDiscount, Vehicle, Driver } = require('../models');
+const { sequelize, Route, DeliveryOrder, User, CustomerItemCode, Category, Location, Batch, BatchItem, CustomerCategoryDiscount, Vehicle, Driver, SalesPersonItem } = require('../models');
 const { generateDocumentNumber } = require('./documentControllerClient');
 const { sendSalesOrderApprovedNotification } = require('../utils/smsService');
 const { Op } = require('sequelize');
@@ -58,7 +58,9 @@ exports.createSalesOrder = async (req, res) => {
             taxAmount,
             totalAmount,
             locationId = 1,
-            totalWeight
+            totalWeight,
+            isMobile = false,
+            source = null
         } = req.body;
 
         // Calculate total amount with discounts if items are provided
@@ -71,6 +73,118 @@ exports.createSalesOrder = async (req, res) => {
         if (!currentUserId) {
             await t.rollback();
             return res.status(401).json({ error: 'Unauthorized: missing user context' });
+        }
+
+        // Enforce stock availability and per-rep product permissions for orders placed via the sales app / by sales reps
+        const isMobileOrder = Boolean(isMobile || source === 'mobile');
+        const userRoleName = String((req.user && req.user.role) || '').toLowerCase();
+        const isSalesRepUser = Boolean(
+            req.user && (
+                Number(req.user.roleId) === 4 ||
+                ['salesperson', 'sales_person', 'sales_rep', 'sales rep', 'bdm'].includes(userRoleName)
+            )
+        );
+        const enforceSalesAppRules = isMobileOrder || isSalesRepUser;
+        const effectiveSalesPersonId = (idSalesPerson && idSalesPerson != 0 && idSalesPerson != '0')
+            ? Number(idSalesPerson)
+            : (isSalesRepUser && req.user ? Number(req.user.id) : null);
+
+        if (enforceSalesAppRules && Array.isArray(items) && items.length > 0) {
+            const orderedQtyMap = new Map();
+            for (const item of items) {
+                const itemId = Number(item.itemId);
+                const qty = Number(item.qty) || 0;
+                if (!itemId || qty <= 0) {
+                    await t.rollback();
+                    const msg = 'Each ordered item must have a valid product and quantity greater than 0.';
+                    return res.status(400).json({ success: false, message: msg, error: msg });
+                }
+                orderedQtyMap.set(itemId, (orderedQtyMap.get(itemId) || 0) + qty);
+            }
+
+            const orderedItemIds = Array.from(orderedQtyMap.keys());
+            const itemRecords = await Item.findAll({
+                where: { id: { [Op.in]: orderedItemIds } },
+                attributes: ['id', 'name', 'unit'],
+                transaction: t
+            });
+            const itemRecordMap = new Map(itemRecords.map(i => [Number(i.id), i]));
+
+            // 1. Verify per-sales-rep product permissions
+            if (effectiveSalesPersonId) {
+                const repItemRules = await SalesPersonItem.findAll({
+                    where: { userId: effectiveSalesPersonId },
+                    attributes: ['itemId', 'isAllowed'],
+                    transaction: t
+                });
+
+                if (repItemRules.length > 0) {
+                    const allowedItemIdSet = new Set(
+                        repItemRules.filter(r => r.isAllowed).map(r => Number(r.itemId))
+                    );
+                    const blockedItemIds = orderedItemIds.filter(id => !allowedItemIdSet.has(id));
+                    if (blockedItemIds.length > 0) {
+                        const blockedNames = blockedItemIds.map(id => itemRecordMap.get(id)?.name || `Item #${id}`);
+                        const msg = `You are not permitted to sell the following product(s): ${blockedNames.join(', ')}`;
+                        await t.rollback();
+                        return res.status(403).json({
+                            success: false,
+                            message: msg,
+                            error: msg,
+                            blockedItemIds
+                        });
+                    }
+                }
+            }
+
+            // 2. Verify live store stock availability (block out-of-stock & over-ordering)
+            const stockWhereClause = {
+                itemId: { [Op.in]: orderedItemIds },
+                status: 'Active',
+                storeId: { [Op.ne]: null }
+            };
+            if (locationId) {
+                stockWhereClause.locationId = locationId;
+            }
+
+            const stocks = await Stock.findAll({
+                where: stockWhereClause,
+                attributes: ['itemId', 'availableQty'],
+                transaction: t
+            });
+
+            const stockQtyMap = new Map();
+            for (const s of stocks) {
+                const itemId = Number(s.itemId);
+                stockQtyMap.set(itemId, (stockQtyMap.get(itemId) || 0) + Number(s.availableQty || 0));
+            }
+
+            const stockViolations = [];
+            const outOfStockItems = [];
+            for (const [itemId, requestedQty] of orderedQtyMap.entries()) {
+                const availableQty = Math.max(0, stockQtyMap.get(itemId) || 0);
+                const itemInfo = itemRecordMap.get(itemId);
+                const itemName = itemInfo ? itemInfo.name : `Item #${itemId}`;
+
+                if (availableQty <= 0) {
+                    stockViolations.push(`"${itemName}" is out of stock`);
+                    outOfStockItems.push({ itemId, name: itemName, requestedQty, availableQty: 0 });
+                } else if (requestedQty > availableQty) {
+                    stockViolations.push(`"${itemName}" has insufficient stock (Requested: ${requestedQty}, Available: ${availableQty})`);
+                    outOfStockItems.push({ itemId, name: itemName, requestedQty, availableQty });
+                }
+            }
+
+            if (stockViolations.length > 0) {
+                const msg = `Cannot place order: ${stockViolations.join('; ')}`;
+                await t.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: msg,
+                    error: msg,
+                    outOfStockItems
+                });
+            }
         }
         // Generate order number if not provided
         let orderNumber = await generateDocumentNumber('SO', locationId);
@@ -1260,11 +1374,14 @@ exports.getSalesItemsByCustomer = async (req, res) => {
     }
 };
 
-// Get sales items for mobile with active items, and stock details
+// Get sales items for mobile with active items, per-rep filtering, and stock details
 exports.getSalesItemsByCustomerMobile = async (req, res) => {
     try {
         const { customerId, salespersonId, locationId = 1 } = req.body;
-        console.log("Mobile items request:", customerId, salespersonId, locationId);
+        const effectiveSalespersonId = (salespersonId && Number(salespersonId) > 0)
+            ? Number(salespersonId)
+            : (req.user && req.user.id ? Number(req.user.id) : null);
+        console.log("Mobile items request:", customerId, effectiveSalespersonId, locationId);
 
         // Validate required parameters
         if (!customerId) {
@@ -1286,54 +1403,91 @@ exports.getSalesItemsByCustomerMobile = async (req, res) => {
             });
         }
 
-        // Fetch all active items directly
+        const itemWhere = {
+            status: 'active',
+            doNotAllowDirectSale: false,
+            isProductionRawMaterial: false
+        };
+
+        // Apply per-sales-rep product permissions if configured for this rep
+        if (effectiveSalespersonId) {
+            const repItemRules = await SalesPersonItem.findAll({
+                where: { userId: effectiveSalespersonId },
+                attributes: ['itemId', 'isAllowed']
+            });
+
+            if (repItemRules.length > 0) {
+                const allowedItemIds = repItemRules
+                    .filter(r => r.isAllowed)
+                    .map(r => r.itemId);
+
+                if (allowedItemIds.length === 0) {
+                    return res.json({
+                        success: true,
+                        data: []
+                    });
+                }
+
+                itemWhere.id = { [Op.in]: allowedItemIds };
+            }
+        }
+
+        // Fetch allowed active items
         const items = await Item.findAll({
-            where: {
-                status: 'active',
-                doNotAllowDirectSale: false,
-                isProductionRawMaterial: false
-            },
+            where: itemWhere,
             include: [
                 {
                     model: Category,
                     attributes: ['id', 'name']
                 }
             ],
-            attributes: ['id', 'name', 'unit', 'sellingPrice', 'isFreeIssue', 'freeIssuePerCount', 'freeIssueCount']
+            attributes: ['id', 'name', 'sku', 'unit', 'sellingPrice', 'weight', 'isFreeIssue', 'freeIssuePerCount', 'freeIssueCount'],
+            order: [['name', 'ASC']]
         });
 
-        const itemsWithStock = [];
-
-        for (const item of items) {
-            const stockWhereClause = {
-                itemId: item.id,
-                status: 'Active',
-                storeId: { [Op.ne]: null }
-            };
-
-            if (locationId) {
-                stockWhereClause.locationId = locationId;
-            }
-
-            const stocks = await Stock.findAll({
-                where: stockWhereClause,
-                attributes: ['availableQty']
-            });
-
-            const totalAvailableQty = stocks.reduce((sum, stock) => sum + Number(stock.availableQty || 0), 0);
-
-            itemsWithStock.push({
-                itemId: item.id,
-                name: item.name,
-                categoryName: item.Category ? item.Category.name : null,
-                unit: item.unit,
-                sellingPrice: item.sellingPrice,
-                availableQty: totalAvailableQty,
-                isFreeIssue: item.isFreeIssue,
-                freeIssuePerCount: item.freeIssuePerCount,
-                freeIssueCount: item.freeIssueCount
+        if (items.length === 0) {
+            return res.json({
+                success: true,
+                data: []
             });
         }
+
+        // Batch fetch Active store stock for all returned items
+        const itemIds = items.map(i => i.id);
+        const stockWhereClause = {
+            itemId: { [Op.in]: itemIds },
+            status: 'Active',
+            storeId: { [Op.ne]: null }
+        };
+
+        if (locationId) {
+            stockWhereClause.locationId = locationId;
+        }
+
+        const stocks = await Stock.findAll({
+            where: stockWhereClause,
+            attributes: ['itemId', 'availableQty']
+        });
+
+        const stockByItem = new Map();
+        for (const stock of stocks) {
+            const id = Number(stock.itemId);
+            stockByItem.set(id, (stockByItem.get(id) || 0) + Number(stock.availableQty || 0));
+        }
+
+        const itemsWithStock = items.map(item => ({
+            itemId: item.id,
+            name: item.name,
+            sku: item.sku,
+            categoryName: item.Category ? item.Category.name : null,
+            unit: item.unit,
+            sellingPrice: item.sellingPrice,
+            weight: item.weight,
+            availableQty: Math.max(0, stockByItem.get(Number(item.id)) || 0),
+            isFreeIssue: item.isFreeIssue,
+            freeIssuePerCount: item.freeIssuePerCount,
+            freeIssueCount: item.freeIssueCount
+        }));
 
         res.json({
             success: true,

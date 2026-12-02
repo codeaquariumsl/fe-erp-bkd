@@ -50,6 +50,7 @@ const StockDetail = require('./stockDetail');
 const SalesOrder = require('./salesOrder');
 const SalesOrderItem = require('./salesOrderItem');
 const SalesPersonCustomer = require('./salesPersonCustomer');
+const SalesPersonItem = require('./salesPersonItem');
 const Driver = require('./driver');
 const DeliveryOrder = require('./deliveryOrder');
 const DeliveryOrderItem = require('./deliveryOrderItem');
@@ -304,6 +305,11 @@ User.hasMany(SalesPersonCustomer, { foreignKey: 'userId', as: 'AssignedCustomers
 SalesPersonCustomer.belongsTo(User, { foreignKey: 'userId', as: 'SalesPerson' });
 Customer.hasMany(SalesPersonCustomer, { foreignKey: 'customerId', as: 'SalesPeople' });
 SalesPersonCustomer.belongsTo(Customer, { foreignKey: 'customerId', as: 'Customer' });
+
+User.hasMany(SalesPersonItem, { foreignKey: 'userId', as: 'AssignedItems' });
+SalesPersonItem.belongsTo(User, { foreignKey: 'userId', as: 'SalesPerson' });
+Item.hasMany(SalesPersonItem, { foreignKey: 'itemId', as: 'SalesPeople' });
+SalesPersonItem.belongsTo(Item, { foreignKey: 'itemId', as: 'Item' });
 
 Customer.hasMany(CustomerCategoryDiscount, { foreignKey: 'customerId', as: 'CategoryDiscounts' });
 CustomerCategoryDiscount.belongsTo(Customer, { foreignKey: 'customerId', as: 'Customer' });
@@ -995,6 +1001,7 @@ module.exports = {
     BankStatement,
     BankStatementLine,
     SalesPersonCustomer,
+    SalesPersonItem,
     sequelize,
     StockAdjustment,
     StockAdjustmentItem,

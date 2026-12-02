@@ -1,6 +1,7 @@
 const express = require('express');
 const userController = require('../controllers/userController');
 const roleMiddleware = require('../middleware/roleMiddleware');
+const { permissionMiddleware } = require('../middleware/permissionMiddleware');
 
 const router = express.Router();
 
@@ -40,5 +41,12 @@ router.post('/transfer-customers', userController.transferCustomers);
 router.post('/:id/customers', roleMiddleware(['admin', 'admin']), userController.assignCustomers);
 router.get('/:id/customers', userController.getAssignedCustomers);
 router.delete('/:id/customers/:customerId', roleMiddleware(['admin', 'admin']), userController.removeAssignedCustomer);
+
+// Sales Person Product Assignment (per-rep allowed/blocked products)
+router.get('/:id/items', userController.getAssignedItems);
+router.put('/:id/items', permissionMiddleware('users:edit'), userController.setAssignedItems);
+router.post('/:id/items', permissionMiddleware('users:edit'), userController.assignItems);
+router.delete('/:id/items', permissionMiddleware('users:edit'), userController.resetAssignedItems);
+router.delete('/:id/items/:itemId', permissionMiddleware('users:edit'), userController.removeAssignedItem);
 
 module.exports = router;

@@ -1,4 +1,4 @@
-const { User, Role, Permission, RolePermission, SalesPersonCustomer, Customer, sequelize } = require('../models');
+const { User, Role, Permission, RolePermission, SalesPersonCustomer, SalesPersonItem, Customer, Item, Category, sequelize } = require('../models');
 const Driver = require('../models/driver');
 const bcrypt = require('bcryptjs');
 
@@ -824,6 +824,330 @@ exports.transferCustomers = async (req, res) => {
         res.status(500).json({
             success: false,
             message: 'Error transferring customers',
+            error: error.message
+        });
+    }
+};
+
+// Get assigned/allowed products for a sales person
+exports.getAssignedItems = async (req, res) => {
+    try {
+        const userId = req.params.id;
+
+        const user = await User.findByPk(userId);
+        if (!user) {
+            return res.status(404).json({
+                success: false,
+                message: 'User not found'
+            });
+        }
+
+        const assignments = await SalesPersonItem.findAll({
+            where: { userId },
+            include: [
+                {
+                    model: Item,
+                    as: 'Item',
+                    attributes: ['id', 'name', 'sku', 'unit', 'sellingPrice', 'categoryId', 'status'],
+                    include: [
+                        {
+                            model: Category,
+                            attributes: ['id', 'name']
+                        }
+                    ]
+                }
+            ],
+            attributes: ['id', 'itemId', 'isAllowed', 'assignedDate']
+        });
+
+        const isRestricted = assignments.length > 0;
+        const allowedItemIds = assignments.filter(a => a.isAllowed).map(a => a.itemId);
+        const blockedItemIds = assignments.filter(a => !a.isAllowed).map(a => a.itemId);
+
+        const formattedItems = assignments
+            .filter(a => a.isAllowed && a.Item)
+            .map(a => ({
+                assignmentId: a.id,
+                assignedDate: a.assignedDate,
+                isAllowed: a.isAllowed,
+                ...a.Item.toJSON()
+            }));
+
+        res.status(200).json({
+            success: true,
+            isRestricted,
+            allowedItemIds,
+            blockedItemIds,
+            data: formattedItems,
+            message: 'Assigned products retrieved successfully'
+        });
+    } catch (error) {
+        console.error('Error retrieving assigned products:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error retrieving assigned products',
+            error: error.message
+        });
+    }
+};
+
+// Replace / sync allowed products for a sales person
+exports.setAssignedItems = async (req, res) => {
+    const transaction = await sequelize.transaction();
+    try {
+        const userId = Number(req.params.id);
+        const { itemIds } = req.body;
+        const currentUserId = (req.user && req.user.id) || 1;
+
+        if (!Array.isArray(itemIds)) {
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: 'itemIds must be an array'
+            });
+        }
+
+        const user = await User.findByPk(userId, { transaction });
+        if (!user) {
+            await transaction.rollback();
+            return res.status(404).json({
+                success: false,
+                message: 'User not found'
+            });
+        }
+
+        const uniqueItemIds = [...new Set(itemIds.map(id => Number(id)).filter(id => Number.isInteger(id) && id > 0))];
+
+        if (uniqueItemIds.length > 0) {
+            const validItems = await Item.findAll({
+                where: { id: uniqueItemIds },
+                attributes: ['id'],
+                transaction
+            });
+            if (validItems.length !== uniqueItemIds.length) {
+                await transaction.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: 'One or more item IDs are invalid'
+                });
+            }
+        }
+
+        const sellableItems = await Item.findAll({
+            where: {
+                status: 'active',
+                doNotAllowDirectSale: false,
+                isProductionRawMaterial: false
+            },
+            attributes: ['id'],
+            transaction
+        });
+
+        const allowedSet = new Set(uniqueItemIds);
+        const allItemIdSet = new Set([
+            ...sellableItems.map(i => i.id),
+            ...uniqueItemIds
+        ]);
+
+        await SalesPersonItem.destroy({
+            where: { userId },
+            transaction
+        });
+
+        const now = new Date();
+        const records = Array.from(allItemIdSet).map(itemId => ({
+            userId,
+            itemId,
+            isAllowed: allowedSet.has(itemId),
+            assignedDate: now,
+            createdBy: currentUserId,
+            updatedBy: currentUserId
+        }));
+
+        if (records.length > 0) {
+            await SalesPersonItem.bulkCreate(records, { transaction });
+        }
+
+        await transaction.commit();
+
+        res.status(200).json({
+            success: true,
+            isRestricted: records.length > 0,
+            allowedItemIds: uniqueItemIds,
+            allowedCount: uniqueItemIds.length,
+            blockedCount: Math.max(0, records.length - uniqueItemIds.length),
+            message: `Product permissions saved (${uniqueItemIds.length} allowed, ${Math.max(0, records.length - uniqueItemIds.length)} blocked)`
+        });
+    } catch (error) {
+        await transaction.rollback();
+        console.error('Error setting assigned products:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error saving assigned products',
+            error: error.message
+        });
+    }
+};
+
+// Add allowed products for a sales person
+exports.assignItems = async (req, res) => {
+    const transaction = await sequelize.transaction();
+    try {
+        const userId = Number(req.params.id);
+        const { itemIds } = req.body;
+        const currentUserId = (req.user && req.user.id) || 1;
+
+        if (!Array.isArray(itemIds) || itemIds.length === 0) {
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: 'itemIds must be a non-empty array'
+            });
+        }
+
+        const user = await User.findByPk(userId, { transaction });
+        if (!user) {
+            await transaction.rollback();
+            return res.status(404).json({
+                success: false,
+                message: 'User not found'
+            });
+        }
+
+        const uniqueItemIds = [...new Set(itemIds.map(id => Number(id)).filter(id => Number.isInteger(id) && id > 0))];
+        const validItems = await Item.findAll({ where: { id: uniqueItemIds }, attributes: ['id'], transaction });
+        if (validItems.length !== uniqueItemIds.length) {
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: 'One or more item IDs are invalid'
+            });
+        }
+
+        const now = new Date();
+        for (const itemId of uniqueItemIds) {
+            const existing = await SalesPersonItem.findOne({ where: { userId, itemId }, transaction });
+            if (existing) {
+                await existing.update({ isAllowed: true, updatedBy: currentUserId }, { transaction });
+            } else {
+                await SalesPersonItem.create({
+                    userId,
+                    itemId,
+                    isAllowed: true,
+                    assignedDate: now,
+                    createdBy: currentUserId,
+                    updatedBy: currentUserId
+                }, { transaction });
+            }
+        }
+
+        await transaction.commit();
+        res.status(200).json({
+            success: true,
+            message: `${uniqueItemIds.length} product(s) assigned successfully`,
+            data: uniqueItemIds
+        });
+    } catch (error) {
+        await transaction.rollback();
+        console.error('Error assigning products:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error assigning products',
+            error: error.message
+        });
+    }
+};
+
+// Block a single product for a sales person
+exports.removeAssignedItem = async (req, res) => {
+    const transaction = await sequelize.transaction();
+    try {
+        const userId = Number(req.params.id);
+        const itemId = Number(req.params.itemId);
+        const currentUserId = (req.user && req.user.id) || 1;
+
+        const existingCount = await SalesPersonItem.count({ where: { userId }, transaction });
+
+        if (existingCount === 0) {
+            // Rep was previously unrestricted; initialize all active sellable items as allowed except this blocked item
+            const sellableItems = await Item.findAll({
+                where: {
+                    status: 'active',
+                    doNotAllowDirectSale: false,
+                    isProductionRawMaterial: false
+                },
+                attributes: ['id'],
+                transaction
+            });
+            const allIds = new Set([...sellableItems.map(i => i.id), itemId]);
+            const now = new Date();
+            await SalesPersonItem.bulkCreate(
+                Array.from(allIds).map(id => ({
+                    userId,
+                    itemId: id,
+                    isAllowed: id !== itemId,
+                    assignedDate: now,
+                    createdBy: currentUserId,
+                    updatedBy: currentUserId
+                })),
+                { transaction }
+            );
+        } else {
+            const assignment = await SalesPersonItem.findOne({ where: { userId, itemId }, transaction });
+            if (assignment) {
+                await assignment.update({ isAllowed: false, updatedBy: currentUserId }, { transaction });
+            } else {
+                await SalesPersonItem.create({
+                    userId,
+                    itemId,
+                    isAllowed: false,
+                    assignedDate: new Date(),
+                    createdBy: currentUserId,
+                    updatedBy: currentUserId
+                }, { transaction });
+            }
+        }
+
+        await transaction.commit();
+        res.status(200).json({
+            success: true,
+            message: 'Product blocked for sales person successfully'
+        });
+    } catch (error) {
+        await transaction.rollback();
+        console.error('Error blocking product for sales person:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error blocking product for sales person',
+            error: error.message
+        });
+    }
+};
+
+// Reset all product restrictions for a sales person (allow all products)
+exports.resetAssignedItems = async (req, res) => {
+    try {
+        const userId = Number(req.params.id);
+        const user = await User.findByPk(userId);
+        if (!user) {
+            return res.status(404).json({
+                success: false,
+                message: 'User not found'
+            });
+        }
+
+        await SalesPersonItem.destroy({ where: { userId } });
+
+        res.status(200).json({
+            success: true,
+            isRestricted: false,
+            message: 'Product restrictions cleared. Sales person can now sell all active products.'
+        });
+    } catch (error) {
+        console.error('Error resetting assigned products:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error resetting assigned products',
             error: error.message
         });
     }
