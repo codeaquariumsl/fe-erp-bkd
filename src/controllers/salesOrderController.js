@@ -5,7 +5,7 @@ const Item = require('../models/item');
 const ItemPrice = require('../models/itemPrice');
 const Stock = require('../models/stock');
 const StockDetail = require('../models/stockDetail');
-const { sequelize, Route, DeliveryOrder, User, CustomerItemCode, Category, Location, Batch, BatchItem, CustomerCategoryDiscount, Vehicle, Driver, SalesPersonItem, Invoice, ReceiptInvoice, Receipt, ReceiptPayment, PaymentType } = require('../models');
+const { sequelize, Route, DeliveryOrder, User, CustomerItemCode, Category, Location, Batch, BatchItem, CustomerCategoryDiscount, Vehicle, Driver, SalesPersonItem } = require('../models');
 const { generateDocumentNumber } = require('./documentControllerClient');
 const { sendSalesOrderApprovedNotification } = require('../utils/smsService');
 const { Op } = require('sequelize');
@@ -279,7 +279,8 @@ exports.getAllSalesOrders = async (req, res) => {
             salesPersonId,
             routeId,
             isTaxInvoice,
-            paymentTypeId,
+            paymentMethod,
+            paymentType,
             createdBy,
             status,
             deliveryOrderStatus,
@@ -396,89 +397,20 @@ exports.getAllSalesOrders = async (req, res) => {
             whereClause.isTaxInvoice = false;
         }
 
-        // Receipt Payment Type filter (via Invoice -> ReceiptInvoice -> Receipt -> ReceiptPayment)
-        if (paymentTypeId && paymentTypeId !== 'ALL') {
-            const isUnpaidFilter = String(paymentTypeId).toUpperCase() === 'UNPAID';
-            const parsedPaymentTypeId = !isUnpaidFilter ? Number(paymentTypeId) : null;
-
-            const rpWhere = {
-                [Op.and]: [
-                    { [Op.or]: [{ isCancelled: false }, { isCancelled: null }] },
-                    { [Op.or]: [{ isReturned: false }, { isReturned: null }] },
-                    { [Op.or]: [{ status: { [Op.notIn]: ['CANCELLED', 'RETURNED'] } }, { status: null }] },
-                ],
-                paymentAmount: { [Op.gt]: 0 },
-                ...(parsedPaymentTypeId && !isNaN(parsedPaymentTypeId) ? { paymentTypeId: parsedPaymentTypeId } : {}),
-            };
-
-            const matchingReceiptPayments = await ReceiptPayment.findAll({
-                where: rpWhere,
-                attributes: ['receiptId'],
+        // Customer Payment Method filter (via Customer.paymentMethod)
+        const paymentMethodFilter = paymentMethod || paymentType;
+        if (paymentMethodFilter && paymentMethodFilter !== 'ALL') {
+            const matchingCustomersByPaymentMethod = await Customer.findAll({
+                where: { paymentMethod: paymentMethodFilter },
+                attributes: ['id'],
                 raw: true,
             });
-            const candidateReceiptIds = [...new Set(matchingReceiptPayments.map(rp => rp.receiptId).filter(Boolean))];
+            const customerIdsByPaymentMethod = matchingCustomersByPaymentMethod.map(c => c.id);
 
-            let matchedSalesOrderIds = [];
-            if (candidateReceiptIds.length > 0) {
-                const activeReceipts = await Receipt.findAll({
-                    where: {
-                        id: { [Op.in]: candidateReceiptIds },
-                        [Op.or]: [{ isActive: true }, { isActive: null }],
-                        ...(req.query.locationId ? { locationId: req.query.locationId } : {}),
-                    },
-                    attributes: ['id'],
-                    raw: true,
-                });
-                const activeReceiptIds = activeReceipts.map(r => r.id);
-
-                if (activeReceiptIds.length > 0) {
-                    const receiptInvoices = await ReceiptInvoice.findAll({
-                        where: {
-                            receiptId: { [Op.in]: activeReceiptIds },
-                            paidAmount: { [Op.gt]: 0 },
-                            [Op.or]: [{ isActive: true }, { isActive: null }],
-                        },
-                        attributes: ['invoiceId'],
-                        raw: true,
-                    });
-                    const invoiceIds = [...new Set(receiptInvoices.map(ri => ri.invoiceId).filter(Boolean))];
-
-                    if (invoiceIds.length > 0) {
-                        const invoices = await Invoice.findAll({
-                            where: {
-                                id: { [Op.in]: invoiceIds },
-                                [Op.or]: [{ status: { [Op.ne]: 'Cancelled' } }, { status: null }],
-                            },
-                            attributes: ['id', 'salesOrderId', 'deliveryOrderId'],
-                            include: [
-                                {
-                                    model: DeliveryOrder,
-                                    attributes: ['id', 'salesOrderId'],
-                                    required: false,
-                                },
-                            ],
-                        });
-
-                        const soIdSet = new Set();
-                        invoices.forEach(inv => {
-                            const soId = inv.salesOrderId || inv.DeliveryOrder?.salesOrderId;
-                            if (soId) soIdSet.add(Number(soId));
-                        });
-                        matchedSalesOrderIds = Array.from(soIdSet);
-                    }
-                }
-            }
-
-            if (isUnpaidFilter) {
-                if (matchedSalesOrderIds.length > 0) {
-                    andConditions.push({ id: { [Op.notIn]: matchedSalesOrderIds } });
-                }
+            if (customerIdsByPaymentMethod.length > 0) {
+                andConditions.push({ customerId: { [Op.in]: customerIdsByPaymentMethod } });
             } else {
-                if (matchedSalesOrderIds.length > 0) {
-                    andConditions.push({ id: { [Op.in]: matchedSalesOrderIds } });
-                } else {
-                    andConditions.push({ id: -1 });
-                }
+                andConditions.push({ customerId: -1 });
             }
         }
 
@@ -585,145 +517,19 @@ exports.getAllSalesOrders = async (req, res) => {
 
         // ── Batch fetch missing DeliveryOrders ────────────────────────────────
         const doMap = new Map();
-        const allDoIds = new Set();
-        orders.forEach(order => {
-            (order.DeliveryOrders || []).forEach(d => {
-                if (d.id) allDoIds.add(d.id);
-            });
-        });
         if (ordersWithoutDOs.length > 0) {
             const batchDOs = await DeliveryOrder.findAll({
                 where: { salesOrderId: { [Op.in]: ordersWithoutDOs } },
                 attributes: ['id', 'salesOrderId', 'status']
             });
             batchDOs.forEach(d => {
-                if (d.id) allDoIds.add(d.id);
                 if (!doMap.has(d.salesOrderId)) {
                     doMap.set(d.salesOrderId, d.status);
                 }
             });
         }
 
-        // ── Batch fetch Invoice + Receipt Payment Type breakdown per SalesOrder ─
-        const orderPaymentMap = new Map();
-        const orderIds = orders.map(o => o.id);
-        if (orderIds.length > 0) {
-            const invoiceOrConditions = [{ salesOrderId: { [Op.in]: orderIds } }];
-            if (allDoIds.size > 0) {
-                invoiceOrConditions.push({ deliveryOrderId: { [Op.in]: Array.from(allDoIds) } });
-            }
-
-            const linkedInvoices = await Invoice.findAll({
-                where: {
-                    [Op.or]: invoiceOrConditions,
-                    [Op.and]: [
-                        { [Op.or]: [{ status: { [Op.ne]: 'Cancelled' } }, { status: null }] },
-                    ],
-                },
-                attributes: ['id', 'invoiceNumber', 'salesOrderId', 'deliveryOrderId', 'total', 'paidAmount', 'setoffAmount', 'status'],
-                include: [
-                    {
-                        model: DeliveryOrder,
-                        attributes: ['id', 'salesOrderId'],
-                        required: false,
-                    },
-                    {
-                        model: ReceiptInvoice,
-                        as: 'ReceiptInvoices',
-                        required: false,
-                        where: { [Op.or]: [{ isActive: true }, { isActive: null }] },
-                        attributes: ['id', 'receiptId', 'invoiceId', 'invoiceAmount', 'paidAmount', 'balanceAmount', 'isActive'],
-                        include: [
-                            {
-                                model: Receipt,
-                                as: 'receipt',
-                                required: false,
-                                where: { [Op.or]: [{ isActive: true }, { isActive: null }] },
-                                attributes: ['id', 'receiptNo', 'receiptDate', 'totalPaid', 'totalReturnAmount', 'totalCreditNoteAmount', 'isActive'],
-                                include: [
-                                    {
-                                        model: ReceiptPayment,
-                                        as: 'payments',
-                                        required: false,
-                                        attributes: ['id', 'paymentTypeId', 'paymentAmount', 'status', 'isCancelled', 'isReturned'],
-                                        include: [
-                                            {
-                                                model: PaymentType,
-                                                attributes: ['id', 'paymentTypeName'],
-                                                required: false,
-                                            },
-                                        ],
-                                    },
-                                ],
-                            },
-                        ],
-                    },
-                ],
-            });
-
-            for (const inv of linkedInvoices) {
-                const soId = Number(inv.salesOrderId || inv.DeliveryOrder?.salesOrderId);
-                if (!soId) continue;
-
-                if (!orderPaymentMap.has(soId)) {
-                    orderPaymentMap.set(soId, {
-                        invoiceNumbers: new Set(),
-                        invoicedAmount: 0,
-                        setoffAmount: 0,
-                        allocatedPaidTotal: 0,
-                        byType: new Map(), // paymentTypeId -> { paymentTypeId, paymentTypeName, amount, receiptNumbers: Set }
-                    });
-                }
-                const entry = orderPaymentMap.get(soId);
-                if (inv.invoiceNumber) entry.invoiceNumbers.add(inv.invoiceNumber);
-                entry.invoicedAmount += Number(inv.total) || 0;
-                entry.setoffAmount += Number(inv.setoffAmount) || 0;
-
-                const receiptInvoices = inv.ReceiptInvoices || [];
-                for (const ri of receiptInvoices) {
-                    if (ri.isActive === false) continue;
-                    const receipt = ri.receipt;
-                    if (!receipt || receipt.isActive === false) continue;
-
-                    const validPayments = (receipt.payments || []).filter(
-                        p => !p.isCancelled && !p.isReturned && p.status !== 'CANCELLED' && p.status !== 'RETURNED'
-                    );
-                    if (validPayments.length === 0) continue;
-
-                    const validPaymentsSum = validPayments.reduce((s, p) => s + (Number(p.paymentAmount) || 0), 0);
-                    if (validPaymentsSum <= 0) continue;
-
-                    const returnAmt = Number(receipt.totalReturnAmount) || 0;
-                    const creditNoteAmt = Number(receipt.totalCreditNoteAmount) || 0;
-                    const totalSettlement = validPaymentsSum + returnAmt + creditNoteAmt;
-                    const riPaid = Number(ri.paidAmount) || 0;
-                    const paidPortion = totalSettlement > 0 ? riPaid * (validPaymentsSum / totalSettlement) : 0;
-
-                    for (const p of validPayments) {
-                        const pAmt = Number(p.paymentAmount) || 0;
-                        if (pAmt <= 0) continue;
-                        const allocated = paidPortion * (pAmt / validPaymentsSum);
-                        const ptId = Number(p.paymentTypeId) || 0;
-                        const ptName = p.PaymentType?.paymentTypeName || `Payment Type #${ptId}`;
-
-                        if (!entry.byType.has(ptId)) {
-                            entry.byType.set(ptId, {
-                                paymentTypeId: ptId,
-                                paymentTypeName: ptName,
-                                amount: 0,
-                                receiptNumbers: new Set(),
-                            });
-                        }
-                        const typeRec = entry.byType.get(ptId);
-                        typeRec.amount += allocated;
-                        if (receipt.receiptNo) typeRec.receiptNumbers.add(receipt.receiptNo);
-                        entry.allocatedPaidTotal += allocated;
-                    }
-                }
-            }
-        }
-
-        // ── Enrich each order with DO status + CustomerItemCode + Payment Types ─
+        // ── Enrich each order with DO status + CustomerItemCode (in-memory) ───
         const transformedSalesOrders = [];
 
         for (const order of orders) {
@@ -738,46 +544,7 @@ exports.getAllSalesOrders = async (req, res) => {
             soData.createdUserName = user ? user.username : null;
             soData.createdUserFullName = user ? user.fullName : null;
             soData.deliveryOrderStatus = doStatus;
-
-            // Attach receipt payment type breakdown
-            const payInfo = orderPaymentMap.get(Number(order.id));
-            const orderTotal = Number(soData.totalAmount) || 0;
-            if (payInfo) {
-                const breakdown = Array.from(payInfo.byType.values()).map(t => ({
-                    paymentTypeId: t.paymentTypeId,
-                    paymentTypeName: t.paymentTypeName,
-                    amount: Number(t.amount.toFixed(2)),
-                    receiptCount: t.receiptNumbers.size,
-                    receiptNumbers: Array.from(t.receiptNumbers),
-                }));
-                const paidAmt = Number(payInfo.allocatedPaidTotal.toFixed(2));
-                const setoffAmt = Number(payInfo.setoffAmount.toFixed(2));
-                const invoicedAmt = Number(payInfo.invoicedAmount.toFixed(2));
-                const referenceTotal = invoicedAmt > 0 ? invoicedAmt : orderTotal;
-                const balanceAmt = Number(Math.max(0, referenceTotal - paidAmt - setoffAmt).toFixed(2));
-
-                soData.paymentBreakdown = breakdown;
-                soData.paymentTypes = breakdown.map(b => b.paymentTypeName);
-                soData.paymentTypeIds = breakdown.map(b => b.paymentTypeId);
-                soData.paidAmount = paidAmt;
-                soData.setoffAmount = setoffAmt;
-                soData.invoicedAmount = invoicedAmt;
-                soData.balanceAmount = balanceAmt;
-                soData.invoiceNumbers = Array.from(payInfo.invoiceNumbers);
-                soData.paymentStatus = (paidAmt + setoffAmt >= referenceTotal - 0.01 && referenceTotal > 0)
-                    ? 'Paid'
-                    : (paidAmt + setoffAmt > 0 ? 'Partially Paid' : 'Unpaid');
-            } else {
-                soData.paymentBreakdown = [];
-                soData.paymentTypes = [];
-                soData.paymentTypeIds = [];
-                soData.paidAmount = 0;
-                soData.setoffAmount = 0;
-                soData.invoicedAmount = 0;
-                soData.balanceAmount = Number(orderTotal.toFixed(2));
-                soData.invoiceNumbers = [];
-                soData.paymentStatus = 'Unpaid';
-            }
+            soData.customerPaymentMethod = soData.Customer?.paymentMethod || null;
 
             // Enhance items with pre-fetched CustomerItemCode
             if (soData.SalesOrderItems && soData.SalesOrderItems.length > 0) {
